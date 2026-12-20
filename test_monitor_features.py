@@ -179,7 +179,10 @@ class DesktopTests(unittest.TestCase):
             app.root.minsize(300, 140)
             app.control_frame.pack_forget()
             app.locked = True
-            app.tokens[0].stale = True
+            # Let the same age check as live polling derive the status.
+            app.tokens[0].updated_at = time.time() - 300
+            app.last_age_check = 0
+            app.process_queue()
             app.render_tokens()
             app.root.update()
             change = app.rows[app.tokens[0].uid]["change"]
