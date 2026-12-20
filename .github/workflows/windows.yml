@@ -1,0 +1,52 @@
+name: Windows checks
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt "pyinstaller>=6.13,<7"
+      - name: Run offline tests
+        run: python -m unittest discover -v
+      - name: Build Windows executable
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name CryptoMiniMonitor_visible_tray crypto_monitor.py
+      - name: Verify startup
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP "monitor-test"
+          $app = Start-Process .\dist\CryptoMiniMonitor_visible_tray.exe -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 45; $i++) {
+              Start-Sleep -Seconds 1
+              if ($app.HasExited) { throw "Monitor exited before showing the window" }
+              $window = Get-Process -Name CryptoMiniMonitor_visible_tray -ErrorAction SilentlyContinue |
+                Where-Object { $_.MainWindowTitle -eq 'Crypto Mini Monitor' }
+              if ($window) { $ready = $true; break }
+            }
+            if (!$ready) { throw "Monitor did not display its main window" }
+          } finally {
+            if (!$app.HasExited) { taskkill /T /F /PID $app.Id }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: CryptoMiniMonitor-Windows-x64
+          path: dist/CryptoMiniMonitor_visible_tray.exe
+          if-no-files-found: error
+          retention-days: 7
