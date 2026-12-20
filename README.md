@@ -1,19 +1,47 @@
-# Windows 加密货币监控小工具
+# Crypto Mini Monitor
 
-这是一个轻量的 Windows 桌面监控窗口，主体使用 Tkinter 实现，托盘图标依赖 `pystray` 和 `Pillow`。
+[![Windows checks](https://github.com/h805846716/CryptoMiniMonitor/actions/workflows/windows.yml/badge.svg)](https://github.com/h805846716/CryptoMiniMonitor/actions/workflows/windows.yml) · [Windows x64 下载](https://github.com/h805846716/CryptoMiniMonitor/releases/latest) · [English](#english) · [更新日志](CHANGELOG.md) · [MIT](LICENSE)
 
-## 运行
+把最多 10 个交易对或链上代币放在一个 Windows 桌面小窗里。选好数据源，设定价格上下限，再点击「启动」即可置顶监控。无需连接钱包，程序不执行交易。
 
-双击 `run.bat`，或在当前目录执行：
+![Windows 上的双行情预览，展示预警入口与区间走势。使用模拟数据。](docs/preview.png)
+
+## 快速上手
+
+1. 在 [Releases](https://github.com/h805846716/CryptoMiniMonitor/releases/latest) 下载 `CryptoMiniMonitor_visible_tray.exe`，或解压便携包后运行其中的同名文件。升级前先退出旧版。
+2. 选择 `Auto`，输入 `BTCUSDT` 或 `ETH-USDT` 并点击「添加」。此时仅预览一次。
+3. 点击每行的「预警」设置下限、上限或两者。单位与所选交易对一致。留空关闭对应方向的预警。
+4. 点击「启动」。第一次有效报价若已触及阈值会提醒一次。持续超限不会重复提醒，离开该区间后再次触及才会重发。点击「解锁」暂停监控并编辑列表。
+
+通知通过系统托盘发出，可能被 Windows 通知设置拦截。软件关闭、电脑休眠或网络中断时，提醒可能延迟或缺失。
+
+## 行情有效性
+
+- 请求失败时保留上次成功的时间和价格，显示「已过期」。尚无成功报价时显示「重试中」。监控时按刷新周期重试，连续失败会逐步延长最短重试间隔，最多 60 秒。
+- 普通行情超过 30 秒或 3 个刷新周期中较长者会标记过期。CoinGecko 的最低时限为 180 秒。过期报价不触发预警。
+- 行内百分比为数据源返回的 24 小时涨跌幅。图内「区间变化」只比较最近最多 72 次采样的首尾报价。
+
+## 迁移配置
+
+未锁定时点击「导出」将列表、别名、预警和界面设置保存为 JSON。导入会校验内容，确认后替换当前设置，建议先导出备份。导出文件含自选列表，请谨慎分享。程序不导出环境变量中的 API Key 或历史价格。
+
+## 从源码运行
+
+建议使用 Windows x64 和 Python 3.13，安装时包含 Tcl/Tk。下载源码并在项目目录执行以下命令。
 
 ```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 python crypto_monitor.py
 ```
 
-开发环境依赖：
+测试和打包可在同一环境中完成。
 
 ```powershell
-python -m pip install -r requirements.txt
+python -m unittest discover -v
+python -m pip install "pyinstaller>=6.13,<7"
+.\build_exe.bat
 ```
 
 ## 添加监控项
@@ -50,3 +78,14 @@ python -m pip install -r requirements.txt
 - CoinGecko：公开 token price by contract address，保留为手动指定数据源。
 
 CoinGecko 免费 API 有缓存和频率限制。程序会对 CoinGecko 合约价格做本地节流：无 Key 时按约 60 秒刷新，设置 `COINGECKO_PRO_API_KEY` 后按约 20 秒刷新。无 Key 时 CoinGecko 当前只允许一次请求查 1 个合约；设置 `COINGECKO_API_KEY` 或 `COINGECKO_PRO_API_KEY` 后，程序会尽量按链合并请求。
+
+## English
+
+Crypto Mini Monitor is an always-on-top Windows widget for up to ten markets. It reads public quotes from Binance, OKX, DEX Screener and CoinGecko. The interface is in Chinese.
+
+1. Download the portable executable from [Releases](https://github.com/h805846716/CryptoMiniMonitor/releases/latest). Start with `Auto`, enter a pair such as `BTCUSDT`, then click **添加** (Add).
+2. Choose **预警** (Alerts) to set a lower or upper limit. Blank fields disable that direction. Click **启动** (Start) to monitor and **解锁** (Unlock) to pause.
+3. The first fresh quote at or beyond a limit triggers a tray notification. It re-arms after the price leaves that zone. **已过期** means stale data. Stale quotes never trigger alerts.
+4. Use **导出** (Export) to back up settings and **导入** (Import) to restore them. Backups include your watchlist and limits. API keys stay in environment variables.
+
+For a bug report, please include the application version, Windows version, data source, and steps to reproduce. Remove keys and private watchlist entries from screenshots before opening an [issue](https://github.com/h805846716/CryptoMiniMonitor/issues).
