@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import filedialog, messagebox, simpledialog
 import tkinter as tk
 from tkinter import ttk
 
@@ -138,6 +138,34 @@ class TokenSpec:
     resolved_symbol: str = ""
     updated_at: float | None = None
     pending_delete: bool = False
+    low: float | None = None
+    high: float | None = None
+    zone: str = ""
+    failed: bool = False
+    stale: bool = False
+    failures: int = 0
+    retry_at: float = 0.0
+
+    def check_alert(self) -> str:
+        """Re-arm after the price leaves a breached zone."""
+        if self.stale or self.price is None:
+            return ""
+        zone = ""
+        if self.low is not None and self.price <= self.low:
+            zone = "下限"
+        elif self.high is not None and self.price >= self.high:
+            zone = "上限"
+        previous, self.zone = self.zone, zone
+        return zone if zone != previous else ""
+
+    def is_stale(self, now: float, interval: int) -> bool:
+        if self.failed:
+            return True
+        if self.updated_at is None:
+            return False
+        # CoinGecko may cache its response for more than one minute.
+        floor = 180 if self.resolved_source == "CoinGecko" else 30
+        return now - self.updated_at > max(floor, 3 * interval)
 
     def to_config(self) -> dict:
         return {
@@ -146,6 +174,8 @@ class TokenSpec:
             "identifier": self.identifier,
             "alias": self.alias,
             "platform": self.platform,
+            "low": self.low,
+            "high": self.high,
         }
 
     @classmethod
@@ -155,7 +185,79 @@ class TokenSpec:
         alias = data.get("alias", "")
         platform = data.get("platform", "auto") or "auto"
         uid = data.get("uid") or make_uid(source, identifier, platform)
-        return cls(uid=uid, source=source, identifier=identifier, alias=alias, platform=platform)
+        low, high = parse_limits(data.get("low"), data.get("high"))
+        return cls(uid=uid, source=source, identifier=identifier, alias=alias, platform=platform,
+                   low=low, high=high)
+
+
+def parse_limits(low, high) -> tuple[float | None, float | None]:
+    def number(value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError("请输入有效的价格")
+        value = float(value)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("价格必须为有限正数")
+        return value
+
+    low, high = number(low), number(high)
+    if low is not None and high is not None and low >= high:
+        raise ValueError("下限必须小于上限")
+    return low, high
+
+
+def read_settings(data: dict) -> tuple[int, int, str, list[TokenSpec]]:
+    if not isinstance(data, dict) or not isinstance(data.get("tokens"), list) or len(data["tokens"]) > 10:
+        raise ValueError("配置应包含最多 10 个监控项")
+    interval, opacity = data.get("interval", 15), data.get("opacity", 84)
+    theme = data.get("theme", "dark")
+    if type(interval) is not int or not 1 <= interval <= 120:
+        raise ValueError("刷新间隔应为 1 到 120 秒")
+    if type(opacity) is not int or not 35 <= opacity <= 100 or theme not in ("dark", "light"):
+        raise ValueError("无效的透明度或主题")
+    tokens = []
+    for item in data["tokens"]:
+        if not isinstance(item, dict) or item.get("source", "CoinGecko") not in SOURCES:
+            raise ValueError("未知行情来源")
+        for key in ("identifier", "alias", "platform"):
+            value = item.get(key, "")
+            if not isinstance(value, str) or len(value) > 512 or not value.isprintable():
+                raise ValueError("监控项格式错误")
+        if not item.get("identifier", "").strip():
+            raise ValueError("缺少合约地址或交易对")
+        spec = TokenSpec.from_config({**item, "uid": None})
+        if any(other.uid == spec.uid for other in tokens):
+            raise ValueError("配置含重复的监控项")
+        tokens.append(spec)
+    return interval, opacity, theme, tokens
+
+
+class LimitDialog(simpledialog.Dialog):
+    def __init__(self, parent, spec):
+        self.spec = spec
+        super().__init__(parent, "价格预警")
+
+    def body(self, master):
+        ttk.Label(master, text="按当前交易对的报价单位填写，留空关闭对应预警。").grid(
+            row=0, columnspan=2, padx=12, pady=8)
+        self.fields = []
+        for i, (label, value) in enumerate([("下限 ≤", self.spec.low), ("上限 ≥", self.spec.high)], 1):
+            ttk.Label(master, text=label).grid(row=i, column=0, padx=8)
+            entry = ttk.Entry(master, width=28)
+            entry.grid(row=i, column=1, padx=8, pady=6)
+            if value is not None:
+                entry.insert(0, str(value))
+            self.fields.append(entry)
+        return self.fields[0]
+
+    def validate(self):
+        try:
+            self.result = parse_limits(*(entry.get() for entry in self.fields))
+            return True
+        except (ValueError, OverflowError):
+            messagebox.showwarning(APP_NAME, "请输入正数，且下限必须小于上限。", parent=self)
+            return False
 
 
 @dataclass
@@ -668,7 +770,7 @@ def format_price(value: float | None) -> str:
         text = f"${value:,.6f}"
     else:
         text = f"${value:.10g}"
-    return text.rstrip("0").rstrip(".")
+    return text if "e" in text else text.rstrip("0").rstrip(".")
 
 
 def format_axis_price(value: float) -> str:
@@ -736,8 +838,10 @@ class CryptoMonitorApp:
 
         self.tokens: list[TokenSpec] = []
         self.rows: dict[str, dict[str, tk.Widget]] = {}
-        self.result_queue: queue.Queue[tuple[str, str, object]] = queue.Queue()
+        self.result_queue: queue.Queue[tuple[str, TokenSpec | None, object]] = queue.Queue()
         self.stop_event = threading.Event()
+        self.poll_interval = 15
+        self.last_age_check = 0.0
         self.worker: threading.Thread | None = None
         self.coingecko_retry_after_id: str | None = None
         self.last_coingecko_refresh = 0.0
@@ -864,6 +968,10 @@ class CryptoMonitorApp:
             font=("Segoe UI", 13),
         )
         self.close_button.pack(side="right", fill="y")
+        self.file_buttons = tk.Frame(self.header, bg=PANEL)
+        self.file_buttons.pack(side="right", padx=6)
+        for title_text, callback in [("导入", self.import_settings), ("导出", self.export_settings)]:
+            ttk.Button(self.file_buttons, text=title_text, width=5, command=callback).pack(side="left", padx=2)
 
         self.body = tk.Frame(self.root, bg=BG)
         self.body.pack(fill="both", expand=True, padx=12, pady=10)
@@ -1045,31 +1153,89 @@ class CryptoMonitorApp:
             font=("Microsoft YaHei UI", 8),
         ).pack(fill="both", expand=True, padx=12)
 
+    def apply_settings(self, settings) -> None:
+        interval, opacity, theme, self.tokens = settings
+        self.interval_var.set(interval)
+        self.opacity_var.set(opacity)
+        self.theme_var.set("白色" if theme == "light" else "黑色")
+        self.apply_theme(theme, rerender=False)
+        self.update_opacity_label()
+
     def load_config(self) -> None:
         if not CONFIG_PATH.exists():
             return
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            self.interval_var.set(int(data.get("interval", 15)))
-            self.opacity_var.set(max(35, min(100, int(data.get("opacity", 84)))))
-            theme = normalize_theme(data.get("theme", "dark"))
-            self.theme_var.set("白色" if theme == "light" else "黑色")
-            tokens = [TokenSpec.from_config(item) for item in data.get("tokens", [])]
-            self.tokens = [token for token in tokens if token.identifier][:10]
-            self.apply_theme(theme, rerender=False)
-            self.update_opacity_label()
+            # Older versions allowed manually typed out-of-range intervals.
+            if isinstance(data, dict):
+                data["interval"] = max(1, min(120, int(data.get("interval", 15))))
+            self.apply_settings(read_settings(data))
         except Exception as exc:
             self.status_var.set(f"配置读取失败：{exc}")
+            self.config_unreadable = True
 
-    def save_config(self) -> None:
-        APP_DIR.mkdir(parents=True, exist_ok=True)
-        data = {
-            "interval": int(self.interval_var.get() or 15),
+    def settings_data(self) -> dict:
+        try:
+            interval = max(1, min(120, int(self.interval_var.get())))
+        except (ValueError, tk.TclError):
+            interval = 15
+        return {
+            "interval": interval,
             "opacity": int(self.opacity_var.get() or 84),
             "theme": normalize_theme(self.theme_var.get()),
             "tokens": [token.to_config() for token in self.tokens],
         }
-        CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def save_config(self) -> None:
+        if getattr(self, "config_unreadable", False):
+            if not messagebox.askyesno(APP_NAME, "原配置无法读取。是否用当前设置覆盖它？", parent=self.root):
+                return
+            self.config_unreadable = False
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        temp = CONFIG_PATH.with_suffix(".tmp")
+        temp.write_text(json.dumps(self.settings_data(), indent=2, ensure_ascii=False), encoding="utf-8")
+        temp.replace(CONFIG_PATH)
+
+    def export_settings(self) -> None:
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".json",
+                                           initialfile="watchlist.json", filetypes=[("JSON", "*.json")])
+        if path:
+            try:
+                Path(path).write_text(json.dumps(self.settings_data(), indent=2, ensure_ascii=False), encoding="utf-8")
+                self.status_var.set("配置已导出。")
+            except OSError as exc:
+                messagebox.showerror(APP_NAME, str(exc), parent=self.root)
+
+    def import_settings(self) -> None:
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "rb") as stream:
+                raw = stream.read(131073)
+            if len(raw) > 131072:
+                raise ValueError("配置文件超过 128 KB")
+            settings = read_settings(json.loads(raw.decode("utf-8-sig")))
+        except (ValueError, OSError, OverflowError, RecursionError) as exc:
+            messagebox.showerror(APP_NAME, f"无法导入：{exc}", parent=self.root)
+            return
+        if not messagebox.askyesno(APP_NAME, f"用文件中的 {len(settings[3])} 个监控项和设置替换当前配置？",
+                                  parent=self.root):
+            return
+        self.apply_settings(settings)
+        self.save_config()
+        self.render_tokens()
+        self.status_var.set("配置已导入。")
+        self.preview_token_prices()
+
+    def edit_limits(self, spec: TokenSpec) -> None:
+        result = LimitDialog(self.root, spec).result
+        if result is not None:
+            spec.low, spec.high = result
+            spec.zone = ""
+            self.save_config()
+            self.render_tokens()
+            self.status_var.set("预警已保存，启动监控后生效。")
 
     def update_opacity_label(self) -> None:
         if hasattr(self, "opacity_label"):
@@ -1264,6 +1430,7 @@ class CryptoMonitorApp:
         for spec in self.tokens:
             if self.locked:
                 self.render_compact_token(spec)
+                self.update_row(spec)
                 continue
 
             card_bg = DELETE_BG if spec.pending_delete else PANEL
@@ -1327,6 +1494,12 @@ class CryptoMonitorApp:
             )
             change_label.pack(side="left", padx=(0, 8))
 
+            enabled = spec.low is not None or spec.high is not None
+            tk.Button(right, text="已设预警" if enabled else "预警",
+                      command=lambda item=spec: self.edit_limits(item),
+                      bg=PANEL_2, fg=ACCENT if enabled else TEXT, relief="flat",
+                      font=("Microsoft YaHei UI", 9), padx=6, pady=2).pack(side="left", padx=(0, 6))
+
             remove_button = tk.Button(
                 right,
                 text="撤销" if spec.pending_delete else "×",
@@ -1355,7 +1528,7 @@ class CryptoMonitorApp:
                 "change": change_label,
                 "canvas": canvas,
             }
-            self.draw_chart(spec.uid)
+            self.update_row(spec)
 
         self.update_scroll_region()
 
@@ -1459,8 +1632,8 @@ class CryptoMonitorApp:
         source = self.source_var.get().strip() or "Auto"
         identifier = self.identifier_var.get().strip()
         platform = normalize_platform(self.platform_var.get())
-        if not identifier:
-            messagebox.showwarning(APP_NAME, "请输入合约地址或交易对。")
+        if not identifier or not identifier.isprintable() or len(identifier) > 512:
+            messagebox.showwarning(APP_NAME, "请输入有效的合约地址或交易对。")
             return
 
         uid = make_uid(source, identifier, platform)
@@ -1485,7 +1658,7 @@ class CryptoMonitorApp:
             alias = ""
         if spec.alias == alias:
             return
-        spec.alias = alias
+        spec.alias = alias[:512]
         self.save_config()
         self.update_row(spec)
         self.status_var.set("名称已更新。")
@@ -1526,18 +1699,27 @@ class CryptoMonitorApp:
 
         try:
             interval = int(self.interval_var.get())
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, tk.TclError):
             interval = 15
         interval = max(1, min(120, interval))
         self.interval_var.set(interval)
+        self.poll_interval = interval
+        for spec in self.tokens:
+            spec.zone = ""
+            spec.retry_at = 0
+            spec.failures = 0
         self.save_config()
 
+        if self.coingecko_retry_after_id is not None:
+            self.root.after_cancel(self.coingecko_retry_after_id)
+            self.coingecko_retry_after_id = None
         self.locked = True
         self.unlocked_geometry = self.root.geometry()
-        self.stop_event.clear()
+        self.stop_event = threading.Event()
         self.root.attributes("-alpha", self.lock_opacity())
         self.root.attributes("-topmost", True)
         self.lock_badge.configure(text="已锁定", bg=LOCK_BG, fg=GREEN)
+        self.file_buttons.pack_forget()
         self.close_button.pack_forget()
         self.unlock_button.pack(side="right", padx=(0, 8), pady=5)
         self.control_frame.pack_forget()
@@ -1546,9 +1728,8 @@ class CryptoMonitorApp:
         self.status_var.set(f"监控中，每 {interval} 秒刷新。点击右上角“解锁”可移动或停止。")
         self.enter_locked_tray_mode()
 
-        if self.worker is None or not self.worker.is_alive():
-            self.worker = threading.Thread(target=self.poll_loop, daemon=True)
-            self.worker.start()
+        self.worker = threading.Thread(target=self.poll_loop, args=(self.stop_event,), daemon=True)
+        self.worker.start()
 
     def unlock(self) -> None:
         removed_count = sum(1 for token in self.tokens if token.pending_delete)
@@ -1563,6 +1744,7 @@ class CryptoMonitorApp:
         self.lock_badge.configure(text="未锁定", bg=PANEL_2, fg=MUTED)
         self.unlock_button.pack_forget()
         self.close_button.pack(side="right", fill="y")
+        self.file_buttons.pack(side="right", padx=6)
         self.root.minsize(520, 260)
         if self.unlocked_geometry:
             self.root.geometry(self.unlocked_geometry)
@@ -1593,13 +1775,12 @@ class CryptoMonitorApp:
         self.root.minsize(300, 140)
         self.root.geometry(f"{width}x{height}+{x}+{y}")
 
-    def poll_loop(self) -> None:
-        while not self.stop_event.is_set():
+    def poll_loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
             snapshot = list(self.tokens)
-            self.refresh_specs(snapshot, False)
+            self.refresh_specs(snapshot, False, stop)
 
-            interval = max(1, min(120, int(self.interval_var.get() or 15)))
-            self.stop_event.wait(interval)
+            stop.wait(self.poll_interval)
 
     def coingecko_min_interval(self) -> int:
         return COINGECKO_PRO_MIN_SECONDS if os.getenv("COINGECKO_PRO_API_KEY") else COINGECKO_PUBLIC_MIN_SECONDS
@@ -1617,12 +1798,12 @@ class CryptoMonitorApp:
 
         self.coingecko_retry_after_id = self.root.after(delay_ms, retry)
 
-    def refresh_specs(self, specs: list[TokenSpec], allow_defer: bool) -> None:
+    def refresh_specs(self, specs: list[TokenSpec], allow_defer: bool, stop: threading.Event | None = None) -> None:
         cex_specs: list[TokenSpec] = []
         coingecko_specs: list[TokenSpec] = []
         dex_specs: list[TokenSpec] = []
         for spec in specs:
-            if spec.pending_delete:
+            if spec.pending_delete or (not allow_defer and time.monotonic() < spec.retry_at):
                 continue
             source = resolve_source(spec.source, spec.identifier)
             if source == "CoinGecko":
@@ -1633,13 +1814,13 @@ class CryptoMonitorApp:
                 cex_specs.append(spec)
 
         for spec in cex_specs:
-            if self.stop_event.is_set() and self.locked:
-                break
+            if stop and stop.is_set():
+                return
             self.fetch_once(spec)
 
-        if coingecko_specs:
+        if coingecko_specs and not (stop and stop.is_set()):
             self.refresh_coingecko_specs(coingecko_specs, allow_defer)
-        if dex_specs:
+        if dex_specs and not (stop and stop.is_set()):
             self.refresh_dex_specs(dex_specs)
 
     def refresh_dex_specs(self, specs: list[TokenSpec]) -> None:
@@ -1648,7 +1829,7 @@ class CryptoMonitorApp:
             platform, contract = split_coingecko_identifier(spec.identifier, spec.platform)
             contract = extract_contract(contract) or contract
             if not contract:
-                self.result_queue.put(("error", spec.uid, "DEX 需要合约地址，例如 0x..."))
+                self.result_queue.put(("error", spec, "DEX 需要合约地址，例如 0x..."))
                 continue
             groups.setdefault(platform, []).append((spec, contract))
 
@@ -1657,24 +1838,24 @@ class CryptoMonitorApp:
                 rows = query_dexscreener_pairs(platform, [contract for _spec, contract in items])
             except Exception as exc:
                 for spec, _contract in items:
-                    self.result_queue.put(("error", spec.uid, str(exc)))
+                    self.result_queue.put(("error", spec, str(exc)))
                 continue
             for spec, contract in items:
                 pair = rows.get(contract.lower())
                 if not pair:
-                    self.result_queue.put(("error", spec.uid, "DEX 未找到该合约的交易池"))
+                    self.result_queue.put(("error", spec, "DEX 未找到该合约的交易池"))
                     continue
                 try:
-                    self.result_queue.put(("quote", spec.uid, quote_from_dex_pair(contract, pair)))
+                    self.result_queue.put(("quote", spec, quote_from_dex_pair(contract, pair)))
                 except Exception as exc:
-                    self.result_queue.put(("error", spec.uid, str(exc)))
+                    self.result_queue.put(("error", spec, str(exc)))
 
     def queue_coingecko_wait(self, specs: list[TokenSpec], seconds: int, allow_defer: bool) -> None:
         seconds = max(1, int(seconds))
         for spec in specs:
-            self.result_queue.put(("wait", spec.uid, seconds))
+            self.result_queue.put(("wait", spec, seconds))
         if allow_defer:
-            self.schedule_coingecko_retry(seconds)
+            self.result_queue.put(("defer", None, seconds))
 
     def refresh_coingecko_specs(self, specs: list[TokenSpec], allow_defer: bool) -> None:
         now = time.time()
@@ -1699,10 +1880,10 @@ class CryptoMonitorApp:
                 self.queue_coingecko_wait(specs, math.ceil(self.coingecko_backoff_until - time.time()), allow_defer)
                 return
             for spec in specs:
-                self.result_queue.put(("error", spec.uid, f"HTTP {exc.code}：{exc.reason}"))
+                self.result_queue.put(("error", spec, f"HTTP {exc.code}：{exc.reason}"))
         except Exception as exc:
             for spec in specs:
-                self.result_queue.put(("error", spec.uid, str(exc)))
+                self.result_queue.put(("error", spec, str(exc)))
 
     def fetch_coingecko_batch(self, specs: list[TokenSpec]) -> None:
         explicit: dict[str, list[tuple[TokenSpec, str]]] = {}
@@ -1711,7 +1892,7 @@ class CryptoMonitorApp:
         for spec in specs:
             platform, contract = split_coingecko_identifier(spec.identifier, spec.platform)
             if not contract:
-                self.result_queue.put(("error", spec.uid, "CoinGecko 需要合约地址，例如 ethereum:0x..."))
+                self.result_queue.put(("error", spec, "CoinGecko 需要合约地址，例如 ethereum:0x..."))
                 continue
             cached_platform = CONTRACT_PLATFORM_CACHE.get(contract.lower())
             if platform == "auto" and not cached_platform:
@@ -1726,7 +1907,7 @@ class CryptoMonitorApp:
                 if row:
                     self.queue_coingecko_quote(spec, platform, contract, row)
                 else:
-                    self.result_queue.put(("error", spec.uid, f"CoinGecko 未在 {platform} 找到该合约"))
+                    self.result_queue.put(("error", spec, f"CoinGecko 未在 {platform} 找到该合约"))
 
         unresolved = list(auto_items)
         for platform in COINGECKO_AUTO_PLATFORMS:
@@ -1744,11 +1925,11 @@ class CryptoMonitorApp:
             unresolved = next_unresolved
 
         for spec, _contract in unresolved:
-            self.result_queue.put(("error", spec.uid, "CoinGecko 未在自动探测链找到该合约"))
+            self.result_queue.put(("error", spec, "CoinGecko 未在自动探测链找到该合约"))
 
     def queue_coingecko_quote(self, spec: TokenSpec, platform: str, contract: str, row: dict) -> None:
         if "usd" not in row:
-            self.result_queue.put(("error", spec.uid, "CoinGecko 返回数据缺少 USD 价格"))
+            self.result_queue.put(("error", spec, "CoinGecko 返回数据缺少 USD 价格"))
             return
         quote = Quote(
             source="CoinGecko",
@@ -1758,30 +1939,43 @@ class CryptoMonitorApp:
             updated_at=float(row.get("last_updated_at") or time.time()),
             platform=platform,
         )
-        self.result_queue.put(("quote", spec.uid, quote))
+        self.result_queue.put(("quote", spec, quote))
 
     def fetch_once(self, spec: TokenSpec) -> None:
         try:
             quote = fetch_quote(spec)
-            self.result_queue.put(("quote", spec.uid, quote))
+            self.result_queue.put(("quote", spec, quote))
         except urllib.error.HTTPError as exc:
-            self.result_queue.put(("error", spec.uid, f"HTTP {exc.code}：{exc.reason}"))
+            self.result_queue.put(("error", spec, f"HTTP {exc.code}：{exc.reason}"))
         except Exception as exc:
-            self.result_queue.put(("error", spec.uid, str(exc)))
+            self.result_queue.put(("error", spec, str(exc)))
 
     def process_queue(self) -> None:
         changed = False
         while True:
             try:
-                kind, uid, payload = self.result_queue.get_nowait()
+                kind, spec, payload = self.result_queue.get_nowait()
             except queue.Empty:
                 break
 
-            spec = self.find_token(uid)
-            if spec is None or spec.pending_delete:
+            if kind == "defer":
+                self.schedule_coingecko_retry(int(payload))
+                continue
+            # Reject in-flight results for deleted or replaced watchlists.
+            if spec is None or self.find_token(spec.uid) is not spec or spec.pending_delete:
                 continue
 
             if kind == "quote" and isinstance(payload, Quote):
+                if (not math.isfinite(payload.price) or payload.price <= 0
+                        or not math.isfinite(payload.updated_at) or payload.updated_at > time.time() + 60):
+                    kind, payload = "error", "行情数据无效"
+                elif spec.updated_at is not None and payload.updated_at < spec.updated_at:
+                    continue
+
+            if kind == "quote" and isinstance(payload, Quote):
+                spec.failed = False
+                spec.failures = 0
+                spec.retry_at = 0
                 spec.price = payload.price
                 spec.change_pct = payload.change_pct
                 spec.status = "正常"
@@ -1789,31 +1983,59 @@ class CryptoMonitorApp:
                 spec.resolved_platform = payload.platform
                 spec.resolved_symbol = payload.symbol
                 spec.updated_at = payload.updated_at
+                spec.stale = spec.is_stale(time.time(), self.poll_interval)
+                if self.locked:
+                    self.notify_limit(spec)
                 spec.history.append(payload.price)
                 spec.history = spec.history[-72:]
                 self.update_row(spec)
                 changed = True
             elif kind == "error":
                 spec.status = str(payload)[:90]
-                spec.updated_at = time.time()
+                spec.failed = spec.stale = True
+                spec.failures = min(6, spec.failures + 1)
+                delay = min(60, 2 ** spec.failures)
+                spec.retry_at = time.monotonic() + delay
                 self.update_row(spec)
                 changed = True
             elif kind == "wait":
                 seconds = int(payload)
+                if spec.failed:
+                    continue
                 if spec.price is None:
                     spec.status = f"等待 CoinGecko 节流 {seconds}s"
                 else:
                     spec.status = f"正常，CoinGecko {seconds}s 后刷新"
-                spec.updated_at = time.time()
                 self.update_row(spec)
                 changed = True
 
+        now = time.time()
+        if now - self.last_age_check >= 1:
+            self.last_age_check = now
+            for spec in self.tokens:
+                stale = spec.is_stale(now, self.poll_interval)
+                if stale != spec.stale:
+                    spec.stale = stale
+                    self.update_row(spec)
+                    changed = True
+
         if changed:
             active_tokens = [token for token in self.tokens if not token.pending_delete]
-            ok_count = sum(1 for token in active_tokens if token.status.startswith("正常"))
+            ok_count = sum(1 for token in active_tokens if not token.stale and token.status.startswith("正常"))
             total = len(active_tokens)
             self.status_var.set(f"最近刷新：{time.strftime('%H:%M:%S')} · 正常 {ok_count}/{total}")
         self.root.after(250, self.process_queue)
+
+    def notify_limit(self, spec: TokenSpec) -> None:
+        zone = spec.check_alert()
+        if not zone or self.tray_icon is None:
+            return
+        message = f"{self.display_name(spec)} 触及{zone} · {spec.price:.10g} ({spec.resolved_source})"
+        try:
+            self.tray_icon.notify(message[:200], "Crypto Mini Monitor · 价格预警")
+        except Exception:
+            # Notifications may be unsupported or disabled. Keep polling.
+            self.root.bell()
 
     def find_token(self, uid: str) -> TokenSpec | None:
         for spec in self.tokens:
@@ -1833,8 +2055,12 @@ class CryptoMonitorApp:
             widgets["name"].configure(text=compact_text(self.display_name(spec)))
         if "detail" in widgets:
             widgets["detail"].configure(text=self.detail_text(spec))
-        widgets["price"].configure(text=format_price(spec.price))
-        widgets["change"].configure(text=format_pct(spec.change_pct), fg=self.change_color(spec.change_pct))
+        widgets["price"].configure(text=format_price(spec.price), fg=MUTED if spec.stale else TEXT)
+        widgets["change"].configure(
+            text=("已过期" if spec.price is not None else "重试中") if spec.stale else format_pct(spec.change_pct),
+            fg=RED if spec.stale else self.change_color(spec.change_pct),
+            font=("Microsoft YaHei UI", 9, "bold") if spec.stale else ("Consolas", 10, "bold"),
+        )
         if "canvas" in widgets:
             self.draw_chart(spec.uid)
 
