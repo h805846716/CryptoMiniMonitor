@@ -222,7 +222,7 @@ def read_settings(data: dict) -> tuple[int, int, str, list[TokenSpec]]:
             raise ValueError("未知行情来源")
         for key in ("identifier", "alias", "platform"):
             value = item.get(key, "")
-            if not isinstance(value, str) or len(value) > 512 or not value.isprintable():
+            if not isinstance(value, str) or len(value) > 512 or (value and not value.isprintable()):
                 raise ValueError("监控项格式错误")
         if not item.get("identifier", "").strip():
             raise ValueError("缺少合约地址或交易对")
@@ -876,24 +876,18 @@ class CryptoMonitorApp:
         except tk.TclError:
             pass
         style.configure(
-            "Dark.TCombobox",
-            fieldbackground=TEXT if normalize_theme(self.theme_var.get()) == "dark" else PANEL,
-            background=TEXT if normalize_theme(self.theme_var.get()) == "dark" else PANEL,
-            selectbackground=TEXT if normalize_theme(self.theme_var.get()) == "dark" else PANEL,
-            selectforeground=BG if normalize_theme(self.theme_var.get()) == "dark" else TEXT,
-            foreground=TEXT,
-            arrowcolor=BG if normalize_theme(self.theme_var.get()) == "dark" else TEXT,
-            bordercolor=ACCENT,
-            lightcolor=LINE,
-            darkcolor=LINE,
+            "Dark.TCombobox", fieldbackground=PANEL_2, background=PANEL_2,
+            selectbackground=ACCENT, selectforeground=BG, foreground=TEXT,
+            arrowcolor=TEXT, bordercolor=LINE, lightcolor=LINE, darkcolor=LINE,
         )
         style.map(
-            "Dark.TCombobox",
-            fieldbackground=[("readonly", TEXT if normalize_theme(self.theme_var.get()) == "dark" else PANEL)],
-            foreground=[("readonly", BG if normalize_theme(self.theme_var.get()) == "dark" else TEXT)],
-            selectbackground=[("readonly", TEXT if normalize_theme(self.theme_var.get()) == "dark" else PANEL)],
-            selectforeground=[("readonly", BG if normalize_theme(self.theme_var.get()) == "dark" else TEXT)],
+            "Dark.TCombobox", fieldbackground=[("readonly", PANEL_2)],
+            foreground=[("readonly", TEXT)], selectbackground=[("readonly", PANEL_2)],
+            selectforeground=[("readonly", TEXT)],
         )
+        style.configure("File.TButton", background=PANEL_2, foreground=TEXT, padding=(4, 2),
+                        borderwidth=0, font=("Microsoft YaHei UI", 9))
+        style.map("File.TButton", background=[("active", LINE)])
         style.configure(
             "Dark.Horizontal.TScale",
             background=BG,
@@ -971,7 +965,7 @@ class CryptoMonitorApp:
         self.file_buttons = tk.Frame(self.header, bg=PANEL)
         self.file_buttons.pack(side="right", padx=6)
         for title_text, callback in [("导入", self.import_settings), ("导出", self.export_settings)]:
-            ttk.Button(self.file_buttons, text=title_text, width=5, command=callback).pack(side="left", padx=2)
+            ttk.Button(self.file_buttons, text=title_text, width=5, style="File.TButton", command=callback).pack(side="left", padx=2)
 
         self.body = tk.Frame(self.root, bg=BG)
         self.body.pack(fill="both", expand=True, padx=12, pady=10)
@@ -1294,6 +1288,7 @@ class CryptoMonitorApp:
             self.footer.configure(bg=PANEL)
             for widget in self.root.winfo_children():
                 self.apply_theme_to_children(widget)
+            self.file_buttons.configure(bg=PANEL)
             self.lock_badge.configure(bg=LOCK_BG if self.locked else PANEL_2, fg=GREEN if self.locked else MUTED)
             self.close_button.configure(bg=PANEL, fg=MUTED, activebackground=RED)
             self.unlock_button.configure(bg=YELLOW, fg="#141414")
@@ -1544,10 +1539,10 @@ class CryptoMonitorApp:
             bg=card_bg,
             fg=TEXT,
             anchor="w",
-            width=13,
-            font=("Microsoft YaHei UI", 10, "bold"),
+            width=10,
+            font=("Microsoft YaHei UI", 9, "bold"),
         )
-        name_label.pack(side="left", padx=(8, 4), pady=9)
+
 
         price_label = tk.Label(
             row,
@@ -1558,7 +1553,7 @@ class CryptoMonitorApp:
             width=10,
             font=("Consolas", 11, "bold"),
         )
-        price_label.pack(side="left", padx=(0, 4))
+
 
         change_label = tk.Label(
             row,
@@ -1569,7 +1564,9 @@ class CryptoMonitorApp:
             width=8,
             font=("Consolas", 10, "bold"),
         )
-        change_label.pack(side="left", padx=(0, 8))
+        change_label.pack(side="right", padx=(0, 6))
+        price_label.pack(side="right", padx=(0, 4))
+        name_label.pack(side="left", fill="x", expand=True, padx=(6, 2), pady=9)
 
         self.rows[spec.uid] = {
             "card": row,
@@ -2023,7 +2020,8 @@ class CryptoMonitorApp:
             active_tokens = [token for token in self.tokens if not token.pending_delete]
             ok_count = sum(1 for token in active_tokens if not token.stale and token.status.startswith("正常"))
             total = len(active_tokens)
-            self.status_var.set(f"最近刷新：{time.strftime('%H:%M:%S')} · 正常 {ok_count}/{total}")
+            mode = "监控中" if self.locked else "预览"
+            self.status_var.set(f"{mode} · 正常 {ok_count}/{total}")
         self.root.after(250, self.process_queue)
 
     def notify_limit(self, spec: TokenSpec) -> None:
@@ -2075,7 +2073,7 @@ class CryptoMonitorApp:
         width = max(canvas.winfo_width(), 360)
         height = max(canvas.winfo_height(), 86)
         left_pad = 4
-        top_pad = 8
+        top_pad = 24
         bottom_pad = 10
         axis_width = 70
         plot_right = width - axis_width
@@ -2151,7 +2149,7 @@ class CryptoMonitorApp:
             tag_x1 + tag_width / 2,
             tag_y1 + 10,
             text=tag_text,
-            fill="#ffffff",
+            fill="#101317",
             anchor="center",
             font=("Consolas", 8, "bold"),
         )
@@ -2159,12 +2157,12 @@ class CryptoMonitorApp:
         if values[0] > 0:
             local_pct = (values[-1] - values[0]) / values[0] * 100
             canvas.create_text(
-                plot_right - 4,
-                top_pad,
-                text=f"{format_pct(local_pct)} 走势",
+                left_pad,
+                2,
+                text=f"区间变化  {format_pct(local_pct)}",
                 fill=color,
-                anchor="ne",
-                font=("Consolas", 8),
+                anchor="nw",
+                font=("Microsoft YaHei UI", 8),
             )
 
     @staticmethod

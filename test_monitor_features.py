@@ -1,5 +1,6 @@
 """Offline coverage for alerting, resilience, saved settings and the Windows UI."""
 import json
+import math
 import os
 from pathlib import Path
 import queue
@@ -158,7 +159,7 @@ class DesktopTests(unittest.TestCase):
             for name, price, pct in [("BTCUSDT", 84321.55, 2.13), ("ETH-USDT", 2874.29, -1.48)]:
                 token = cm.TokenSpec(cm.make_uid("Auto", name, "auto"), "Auto", name, price=price,
                                      change_pct=pct, updated_at=time.time(), status="正常")
-                token.history = [price * (1 + pct * (i + 3 * cm.math.sin(i) - 22) / 1800) for i in range(22)] + [price]
+                token.history = [price * (1 + pct * (i + 3 * math.sin(i) - 22) / 1800) for i in range(22)] + [price]
                 app.tokens.append(token)
             with patch.object(cm, "LimitDialog", return_value=Mock(result=(80000, 90000))):
                 app.edit_limits(app.tokens[0])
@@ -174,8 +175,14 @@ class DesktopTests(unittest.TestCase):
             if os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("MONITOR_PREVIEW") == "1":
                 from PIL import ImageGrab
                 ImageGrab.grab(window=app.root.winfo_id()).save("preview.png")
+            app.root.geometry("300x180")
+            app.root.minsize(300, 140)
+            app.control_frame.pack_forget()
             app.locked = True
             app.tokens[0].stale = True
             app.render_tokens()
             app.root.update()
-            self.assertEqual(app.rows[app.tokens[0].uid]["change"].cget("text"), "已过期")
+            change = app.rows[app.tokens[0].uid]["change"]
+            self.assertEqual(change.cget("text"), "已过期")
+            self.assertTrue(change.winfo_ismapped())
+            self.assertGreaterEqual(change.winfo_width(), change.winfo_reqwidth())
